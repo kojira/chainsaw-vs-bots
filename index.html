@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>チェーンソー vs botとゾンビ</title>
+<meta name="description" content="押し寄せるbotとゾンビをチェーンソーでなぎ倒すブラウザゲーム">
+<meta property="og:title" content="チェーンソー vs botとゾンビ">
+<meta property="og:description" content="押し寄せるbotとゾンビをチェーンソーでなぎ倒すブラウザゲーム。スマホでもPCでも遊べます。">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🪚</text></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="game" aria-label="ゲーム画面"></canvas>
+<div id="hud" hidden>
+  <div class="bars">
+    <div class="bar hp"><i id="hp"></i><span id="hpText"></span></div>
+    <div class="bar rage"><i id="rage"></i><span>大回転</span></div>
+  </div>
+  <div class="stats"><b id="score">0</b><span id="wave"></span></div>
+  <button id="pauseBtn" aria-label="一時停止">Ⅱ</button>
+</div>
+<div id="combo"></div>
+<div id="banner" role="status"></div>
+<button id="spinBtn" hidden>大回転</button>
+<div id="title" class="panel">
+  <h1>チェーンソー<small>vs</small>botとゾンビ</h1>
+  <p>押し寄せる群れを、刃を当てて全部なぎ倒せ。</p>
+  <dl id="help">
+    <dt>スマホ</dt><dd>画面をドラッグで移動。刃は近い敵を自動で狙う</dd>
+    <dt>PC</dt><dd>WASDか矢印で移動、マウスで狙う</dd>
+    <dt>大回転</dt><dd>敵を倒してゲージを満タンにし、ボタンかスペース</dd>
+  </dl>
+  <button id="startBtn" class="main">エンジン始動</button>
+  <p class="best" id="best"></p>
+</div>
+<div id="upgrade" class="panel" hidden><h2>改造を1つ選ぶ</h2><div id="cards"></div></div>
+<div id="pause" class="panel" hidden>
+  <h2>一時停止</h2>
+  <button id="resumeBtn" class="main">つづける</button>
+  <button id="muteBtn">音: オン</button>
+</div>
+<div id="over" class="panel" hidden>
+  <h2>エンスト…</h2>
+  <p id="result"></p>
+  <button id="againBtn" class="main">もう一度</button>
+</div>
+<script src="game.js"></script>
+</body>
+</html>
