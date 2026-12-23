@@ -1,7 +1,7 @@
 'use strict';
 (() => {
 const $ = id => document.getElementById(id);
-const cv = $('game'), c = cv.getContext('2d');
+const cv = $('game'); let c = cv.getContext('2d');
 const W = 1700, H = 1700, TAU = Math.PI * 2;
 const rnd = (a, b) => a + Math.random() * (b - a);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -11,7 +11,7 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* 保存不可でも遊べる */ } }
 };
-let best = +store.get('chainsaw-best') || 0, muted = store.get('chainsaw-mute') === '1';
+let relayMode = false, best = 0, muted = store.get('chainsaw-mute') === '1';
 let vw, vh, scale, dpr;
 function resize() {
   dpr = Math.min(devicePixelRatio || 1, 2); vw = innerWidth; vh = innerHeight;
@@ -78,6 +78,114 @@ const UPS = [
   ['磁石', 'ハートを遠くから引き寄せる', p => p.magnet += 130]
 ];
 
+// リレーモード: r.kojira.io の kind 1 を受け取り、文字をゾンビに変える
+const RELAY = 'wss://r.kojira.io', bestKey = () => relayMode ? 'chainsaw-best-relay' : 'chainsaw-best';
+const feed = { ws: null, on: false, ok: false, eose: false, fresh: [], old: [], used: [], seen: new Set(), retry: 0, timer: 0 };
+function cleanPost(ev) {
+  if (!ev || ev.kind !== 1 || typeof ev.content !== 'string' || !Array.isArray(ev.tags)) return '';
+  if (ev.tags.some(t => t[0] === 'content-warning')) return '';
+  return ev.content.slice(0, 2000).replace(/https?:\/\/\S+/g, ' ').replace(/(nostr:)?(npub|nprofile|note|nevent|naddr)1[a-z0-9]+/g, ' ')
+    .replace(/:[a-zA-Z0-9_-]+:/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function feedOpen() {
+  feed.on = true; if (feed.ws) return;
+  clearTimeout(feed.timer);
+  let ws; try { ws = new WebSocket(RELAY); } catch { return; }
+  feed.ws = ws; feed.eose = false;
+  ws.onopen = () => { feed.ok = true; feed.retry = 0; ws.send(JSON.stringify(['REQ', 'zombies', { kinds: [1], limit: 150 }])); };
+  ws.onmessage = m => {
+    let d; try { d = JSON.parse(m.data); } catch { return; }
+    if (!Array.isArray(d)) return;
+    if (d[0] === 'EOSE') { feed.eose = true; return; }
+    if (d[0] === 'CLOSED') { ws.close(); return; }
+    if (d[0] !== 'EVENT' || !d[2] || feed.seen.has(d[2].id)) return;
+    if (feed.seen.size > 5000) feed.seen.clear();
+    feed.seen.add(d[2].id);
+    const s = cleanPost(d[2]); if (!s) return;
+    if (feed.eose) { feed.fresh.push({ s, live: true }); if (feed.fresh.length > 40) feed.fresh.shift(); }
+    else feed.old.push({ s, live: false });
+  };
+  ws.onclose = () => { if (feed.ws !== ws) return; feed.ws = null; feed.ok = false; if (feed.on) feed.timer = setTimeout(feedOpen, Math.min(20000, 1000 * 2 ** feed.retry++)); };
+}
+function feedClose() { feed.on = false; clearTimeout(feed.timer); const ws = feed.ws; feed.ws = null; feed.ok = false; if (ws) ws.close(); }
+function takePost() {
+  if (!feed.fresh.length && !feed.old.length && feed.used.length) feed.old = feed.used.splice(0).sort(() => Math.random() - .5);
+  const p = feed.fresh.shift() || feed.old.shift(); if (!p) return null;
+  feed.used.push({ s: p.s, live: false }); if (feed.used.length > 200) feed.used.shift();
+  return p;
+}
+const split = s => typeof Intl !== 'undefined' && Intl.Segmenter ? Array.from(new Intl.Segmenter('ja').segment(s), x => x.segment) : Array.from(s);
+const POST_FONT = '800 21px "Hiragino Sans","Noto Sans JP",sans-serif', MORPH_T = 2.6;
+const lab = document.createElement('canvas'), lc = lab.getContext('2d', { willReadFrequently: true });
+function sample(n) {
+  const w = lab.width, h = lab.height, d = lc.getImageData(0, 0, w, h).data, hit = [];
+  for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) if (d[(y * w + x) * 4 + 3] > 150) hit.push(y * w + x);
+  const out = []; if (!hit.length) return out;
+  for (let i = 0; i < n; i++) { const k = hit[Math.floor(Math.random() * hit.length)]; out.push({ x: k % w - w / 2, y: Math.floor(k / w) - h / 2, c: [d[k * 4], d[k * 4 + 1], d[k * 4 + 2]] }); }
+  return out;
+}
+const bodies = {};
+function bodyPoints(type) {
+  if (bodies[type]) return bodies[type];
+  const T = TYPES[type]; lab.width = lab.height = Math.ceil(T.r * 4); lc.translate(lab.width / 2, lab.height / 2);
+  const keep = c; c = lc; drawEnemy({ type, ...T, x: 0, y: 0, a: 0, w: 0, hit: 0, hp: 1, mhp: 1 }); c = keep;
+  return bodies[type] = sample(240);
+}
+function spawnPost(post) {
+  const chars = split(post.s), type = chars.length <= 8 ? 'runner' : chars.length >= 80 ? 'brute' : 'zombie';
+  const body = bodyPoints(type), maxW = Math.min(280, vw / scale * .6);
+  lc.font = POST_FONT; const lines = ['']; let cut = false;
+  for (const ch of chars) {
+    const i = lines.length - 1;
+    if (lines[i] && lc.measureText(lines[i] + ch).width > maxW) { if (lines.length === 3) { cut = true; break; } lines.push(ch.trim()); } else lines[i] += ch;
+  }
+  if (cut) lines[2] = split(lines[2]).slice(0, -1).join('') + '…';
+  lab.width = maxW + 40; lab.height = lines.length * 27 + 10; lc.font = POST_FONT; lc.textAlign = 'center'; lc.textBaseline = 'middle'; lc.fillStyle = '#fff';
+  lines.forEach((s, i) => lc.fillText(s, lab.width / 2, 5 + 27 * (i + .5)));
+  const from = sample(240).sort((a, b) => a.x - b.x), flip = 1, to = body.slice().sort((a, b) => a.x - b.x);
+  // 画面内の、プレイヤーと他の文字から離れた場所に出す
+  const cam = camera(), w = vw / scale, h = vh / scale; let bx = 0, by = 0, bs = -1e9;
+  for (let i = 0; i < 24; i++) {
+    const x = clamp(cam.x + rnd(maxW / 2 + 10, w - maxW / 2 - 10), 60, W - 60), y = clamp(cam.y + rnd(110, h - 150 / scale), 60, H - 60);
+    let s = Math.min(260, Math.hypot(x - S.p.x, y - S.p.y)) * 2;
+    for (const e of S.en) if (e.morph < 1) s = Math.min(s, Math.max(Math.abs(e.x - x) / 2.6, Math.abs(e.y - y)) * 3);
+    if (s > bs) { bs = s; bx = x; by = y; }
+  }
+  spawn(type, bx, by);
+  const e = S.en[S.en.length - 1], label = split(post.s);
+  e.morph = 0; e.live = post.live; e.lines = lines; e.label = label.length > 12 ? label.slice(0, 12).join('') + '…' : post.s; e.chars = label.filter(x => x.trim()).slice(0, 14);
+  e.pts = from.map((a, i) => ({ x: a.x, y: a.y, tx: to[i].x * flip, ty: to[i].y, c: to[i].c, d: clamp(.5 + a.x / 300 + rnd(-.15, .15), 0, 1), q: a.x * .06 + rnd(0, .8), g: 16 + 14 * Math.sin(a.x * .11) + rnd(0, 8) }));
+  beep(post.live ? 330 : 95, post.live ? 90 : 45, .5, 'sine', .12);
+}
+const ease = u => u * u * (3 - 2 * u);
+function drawMorph(e) {
+  const m = e.morph, col = e.live ? [255, 201, 60] : [247, 241, 227];
+  c.save(); c.translate(e.x, e.y);
+  const ta = m < .1 ? m / .1 : clamp(1 - (m - .32) / .14, 0, 1);
+  if (ta > 0) {
+    c.globalAlpha = ta; c.font = POST_FONT; c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round'; c.lineWidth = 6; c.strokeStyle = '#14171d'; c.fillStyle = `rgb(${col})`;
+    const wob = calm ? 0 : clamp((m - .12) / .25, 0, 1);
+    e.lines.forEach((s, i) => { const y = 27 * (i + .5 - e.lines.length / 2); c.save(); c.translate(0, y); c.transform(1, Math.sin(m * 26 + i) * .05 * wob, Math.sin(m * 21 + i) * .22 * wob, 1 + wob * .3, 0, 0); c.strokeText(s, 0, 0); c.fillText(s, 0, 0); c.restore(); });
+    c.textBaseline = 'alphabetic';
+  }
+  if (!calm && m > .3) {
+    const pa = clamp((m - .3) / .08, 0, 1) * clamp((1 - m) / .1, 0, 1), pos = [];
+    for (const o of e.pts) {
+      const u = ease(clamp((m - .34 - o.d * .16) / .4, 0, 1)), melt = Math.sin(Math.PI * u), sag = clamp((m - .3) / .15, 0, 1) * (1 - u) * o.g * .35;
+      pos.push(o.x + (o.tx - o.x) * u + Math.sin(o.q + m * 14) * 7 * melt, o.y + (o.ty - o.y) * u + melt * o.g + sag, 2 + melt * 5.5 + u * 1.2, u);
+    }
+    c.globalAlpha = pa; c.fillStyle = '#4d7a2c'; c.beginPath();
+    for (let i = 0; i < pos.length; i += 4) { const R = pos[i + 2] + 2.4 + 3 * Math.sin(Math.PI * pos[i + 3]); c.moveTo(pos[i] + R, pos[i + 1]); c.arc(pos[i], pos[i + 1], R, 0, TAU); }
+    c.fill();
+    for (let i = 0; i < pos.length; i += 4) {
+      const u = pos[i + 3], b = e.pts[i / 4].c, R = pos[i + 2]; c.fillStyle = `rgb(${col.map((v, k) => Math.round(v + (b[k] - v) * u))})`;
+      c.beginPath(); c.arc(pos[i], pos[i + 1], R, 0, TAU); c.fill();
+    }
+  }
+  c.restore();
+  const za = clamp((m - (calm ? .4 : .84)) / .14, 0, 1); if (za > 0) { c.globalAlpha = za; drawEnemy(e, true); c.globalAlpha = 1; }
+}
+
 let S = null, mode = 'title', shake = 0, bannerT = 0;
 const keys = {}, mouse = { x: 0, y: 0, on: false }, stick = { id: null, x: 0, y: 0, dx: 0, dy: 0 };
 function fresh() {
@@ -86,7 +194,7 @@ function fresh() {
 }
 function panel(id) { for (const n of ['title', 'upgrade', 'pause', 'over']) $(n).hidden = n !== id; const play = !id; $('hud').hidden = id === 'title'; $('spinBtn').hidden = !play; }
 function clearInput() { for (const k in keys) keys[k] = false; stick.id = null; stick.dx = stick.dy = 0; }
-function start() { audio(); S = fresh(); resetFloor(); clearInput(); mode = 'play'; panel(null); nextWave(); }
+function start(relay) { audio(); relayMode = relay; best = +store.get(bestKey()) || 0; if (relay) feedOpen(); else feedClose(); S = fresh(); resetFloor(); clearInput(); mode = 'play'; panel(null); nextWave(); }
 function banner(t) { $('banner').textContent = t; $('banner').classList.add('on'); bannerT = 1.6; }
 function nextWave() {
   const w = ++S.wave, n = Math.min(14 + w * 12, 200), q = [];
@@ -95,6 +203,7 @@ function nextWave() {
     q.push(w >= 4 && r < .06 ? 'brute' : w >= 3 && r < .18 ? 'spammer' : w >= 2 && r < .36 ? 'runner' : r < .68 ? 'zombie' : 'bot');
   }
   if (w % 3 === 0) q.splice(Math.floor(n * .3), 0, w % 6 === 0 ? 'bossZombie' : 'bossBot');
+  if (relayMode) { const boss = q.find(t => TYPES[t].boss); q.length = 0; for (let i = 0; i < Math.min(6 + w * 5, 60); i++) q.push('post'); if (boss) q.splice(Math.floor(q.length / 2), 0, 'bossZombie'); }
   S.queue = q; S.spawnT = .7; S.clearT = 0;
   banner(w % 3 === 0 ? `ウェーブ${w} ボス襲来` : `ウェーブ${w}`);
 }
@@ -120,6 +229,7 @@ function kill(e) {
   burst(e.x, e.y, e.bot, e.boss ? 90 : 14, e.boss ? 520 : 280); stain(e.x, e.y, e.bot, e.boss);
   text(e.x, e.y - e.r, '+' + pt, '#fff', e.boss ? 40 : 17);
   shake = Math.max(shake, e.boss ? 20 : 3);
+  if (e.chars) for (const ch of e.chars) if (S.parts.length < 380) { const a = rnd(0, TAU), v = rnd(90, 330); S.parts.push({ x: e.x, y: e.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, r: 6, t: rnd(.6, 1.1), a: rnd(-1, 1), col: e.live ? '#ffc93c' : '#f7f1e3', ch }); }
   beep(e.bot ? 520 : 190, e.bot ? 90 : 45, e.boss ? .7 : .13, e.bot ? 'square' : 'sawtooth', .1);
   if (e.boss) { for (let i = 0; i < 4; i++) S.items.push({ x: e.x + rnd(-50, 50), y: e.y + rnd(-50, 50), t: 20 }); }
   else if (Math.random() < .035) S.items.push({ x: e.x, y: e.y, t: 12 });
@@ -130,7 +240,7 @@ function hurt(d) {
   if (p.hp <= 0) { p.hp = 0; gameOver(); }
 }
 function gameOver() {
-  mode = 'over'; clearInput(); const rec = S.score > best; if (rec) { best = S.score; store.set('chainsaw-best', best); }
+  mode = 'over'; clearInput(); const rec = S.score > best; if (rec) { best = S.score; store.set(bestKey(), best); }
   $('result').innerText = `${rec ? '自己ベスト更新！\n' : ''}スコア ${S.score.toLocaleString()}\nウェーブ${S.wave}まで到達、${S.kills}体撃破\n最大${S.maxCombo}コンボ`;
   updateHud(); panel('over'); $('againBtn').focus();
 }
@@ -153,7 +263,7 @@ function step(dt) {
   if (ml > .1) p.walk += dt * 11;
   p.inv -= dt;
   let near = null, nd = 1e9;
-  for (const e of S.en) { const d = Math.hypot(e.x - p.x, e.y - p.y) - e.r; if (d < nd) { nd = d; near = e; } }
+  for (const e of S.en) { if (e.morph < 1) continue; const d = Math.hypot(e.x - p.x, e.y - p.y) - e.r; if (d < nd) { nd = d; near = e; } }
   if (p.spin > 0) { p.spin -= dt; p.a += 19 * dt; if (p.spin <= 0) p.inv = .6; }
   else {
     let ta = p.a;
@@ -165,6 +275,7 @@ function step(dt) {
   // 刃の判定
   const spinning = p.spin > 0, reach = p.len * (spinning ? 1.45 : 1); S.cutting = Math.max(0, S.cutting - dt * 6);
   for (const e of S.en) {
+    if (e.morph < 1) continue;
     const dx = e.x - p.x, dy = e.y - p.y, d = Math.hypot(dx, dy) || 1, a = Math.atan2(dy, dx);
     e.hit -= dt;
     const wide = p.arc + Math.asin(Math.min(1, e.r / Math.max(d, e.r))) * .65;
@@ -177,6 +288,7 @@ function step(dt) {
   for (let i = S.en.length - 1; i >= 0; i--) if (S.en[i].hp <= 0) { const e = S.en[i]; S.en.splice(i, 1); kill(e); }
   // 敵
   for (let i = 0; i < S.en.length; i++) {
+    if (S.en[i].morph < 1) { const e = S.en[i]; e.morph += dt / MORPH_T; if (e.morph >= 1) { e.pts = e.lines = null; beep(120, 70, .3, 'sawtooth', .07); } continue; }
     const e = S.en[i], dx = p.x - e.x, dy = p.y - e.y, d = Math.hypot(dx, dy) || 1; e.w += dt * e.sp * .1; e.a = Math.atan2(dy, dx);
     let s = e.sp * (e.hit > 0 ? .6 : 1);
     if (e.shoot) {
@@ -190,7 +302,7 @@ function step(dt) {
     }
     const wob = e.bot ? 0 : Math.sin(e.w) * .35, a = e.a + wob;
     e.x += (Math.cos(a) * s + e.kx) * dt; e.y += (Math.sin(a) * s + e.ky) * dt; const fr = Math.exp(-7 * dt); e.kx *= fr; e.ky *= fr;
-    for (let j = i + 1; j < S.en.length; j++) { const o = S.en[j], ox = o.x - e.x, oy = o.y - e.y, m = (e.r + o.r) * .85; if (Math.abs(ox) < m && Math.abs(oy) < m) { const q = Math.hypot(ox, oy) || 1; if (q < m) { const u = (m - q) / q * .25, we = o.r / (e.r + o.r); e.x -= ox * u * we * 2; e.y -= oy * u * we * 2; o.x += ox * u * (1 - we) * 2; o.y += oy * u * (1 - we) * 2; } } }
+    for (let j = i + 1; j < S.en.length; j++) { const o = S.en[j]; if (o.morph < 1) continue; const ox = o.x - e.x, oy = o.y - e.y, m = (e.r + o.r) * .85; if (Math.abs(ox) < m && Math.abs(oy) < m) { const q = Math.hypot(ox, oy) || 1; if (q < m) { const u = (m - q) / q * .25, we = o.r / (e.r + o.r); e.x -= ox * u * we * 2; e.y -= oy * u * we * 2; o.x += ox * u * (1 - we) * 2; o.y += oy * u * (1 - we) * 2; } } }
     e.x = clamp(e.x, e.r, W - e.r); e.y = clamp(e.y, e.r, H - e.r);
     if (Math.hypot(p.x - e.x, p.y - e.y) < e.r + p.r - 3) hurt(e.dmg);
     if (mode !== 'play') return;
@@ -210,6 +322,16 @@ function step(dt) {
   if (S.comboT > 0 && (S.comboT -= dt) <= 0) S.combo = 0;
   // 出現
   S.spawnT -= dt;
+  if (relayMode) {
+    const forming = S.en.reduce((n, e) => n + (e.morph < 1 ? 1 : 0), 0), cap = Math.min(3 + Math.floor(S.wave / 2), vw < 600 ? 5 : 8);
+    // いま流れてきた投稿は順番待ちに割り込む
+    if (feed.fresh.length && S.queue.length && forming < cap + 2 && S.en.length < 75) { const i = S.queue.indexOf('post'); if (i >= 0) S.queue.splice(i, 1); spawnPost(takePost()); }
+    else if (S.queue.length && S.spawnT <= 0 && S.en.length < 75) {
+      if (S.queue[0] !== 'post') spawn(S.queue.shift());
+      else if (forming < cap) { const post = takePost(); if (post) { S.queue.shift(); spawnPost(post); } }
+      S.spawnT = Math.max(.28, .8 - S.wave * .06);
+    }
+  } else
   if (S.queue.length && S.spawnT <= 0 && S.en.length < 75) { const n = Math.min(S.queue.length, 3 + Math.floor(S.wave * .8)); for (let i = 0; i < n; i++) spawn(S.queue.shift()); S.spawnT = Math.max(.3, .85 - S.wave * .05); }
   if (!S.queue.length && !S.en.length) { S.shots.length = 0; S.clearT += dt; if (S.clearT > 1) offerUpgrade(); }
 }
@@ -221,7 +343,8 @@ function camera() { const w = vw / scale, h = vh / scale, m = 70; return { x: w 
 
 function ell(x, y, rx, ry, col) { c.fillStyle = col; c.beginPath(); c.ellipse(x, y, rx, ry, 0, 0, TAU); c.fill(); }
 function box(x, y, w, h, r, col) { c.fillStyle = col; c.beginPath(); c.roundRect ? c.roundRect(x, y, w, h, r) : c.rect(x, y, w, h); c.fill(); }
-function drawEnemy(e) {
+function drawEnemy(e, bare) {
+  if (e.morph < 1 && !bare) { drawMorph(e); return; }
   const s = e.r / 19, flash = e.hit > 0 && Math.floor(S.t * 30) % 2;
   c.save(); c.translate(e.x, e.y); ell(0, e.r * .8, e.r, e.r * .4, '#0004'); c.scale(s, s);
   const flip = Math.cos(e.a) < 0 ? -1 : 1, b = Math.sin(e.w) * 2;
@@ -242,6 +365,7 @@ function drawEnemy(e) {
     c.fillStyle = '#3b2b2b'; c.fillRect(-5 + flip * 3, -5 + b * .5, 10, 3); c.fillStyle = '#4a5532'; c.fillRect(-9, -24 + b * .5, 6, 5); c.fillRect(-1, -25 + b * .5, 5, 5);
   }
   c.restore();
+  if (e.label && !bare) { const y = e.y - e.r * 1.65 - 5; c.font = '700 12px "Hiragino Sans","Noto Sans JP",sans-serif'; c.textAlign = 'center'; c.lineJoin = 'round'; c.lineWidth = 3; c.strokeStyle = '#14171d'; c.strokeText(e.label, e.x, y); c.fillStyle = e.live ? '#ffc93c' : '#f7f1e3'; c.fillText(e.label, e.x, y); }
   if (e.boss || (e.type === 'brute' && e.hp < e.mhp)) { const w = e.r * 2; c.fillStyle = '#111b'; c.fillRect(e.x - e.r, e.y - e.r * 1.65, w, 7); c.fillStyle = '#e63b3b'; c.fillRect(e.x - e.r, e.y - e.r * 1.65, w * Math.max(0, e.hp / e.mhp), 7); }
 }
 function drawPlayer() {
@@ -277,7 +401,7 @@ function draw() {
   for (const e of list) e === S.p ? (mode === 'title' || drawPlayer()) : drawEnemy(e);
   c.textAlign = 'center'; c.font = '800 13px sans-serif';
   for (const b of S.shots) { const w = b.s.length * 13 + 12; box(b.x - w / 2, b.y - 11, w, 22, 5, '#ff3d5a'); c.fillStyle = '#fff'; c.fillText(b.s, b.x, b.y + 5); }
-  for (const o of S.parts) { c.fillStyle = o.col; c.save(); c.translate(o.x, o.y); c.rotate(o.a + o.t * 8); c.fillRect(-o.r, -o.r, o.r * 2, o.r * 1.5); c.restore(); }
+  for (const o of S.parts) { c.fillStyle = o.col; c.save(); c.translate(o.x, o.y); c.rotate(o.a + o.t * (o.ch ? 3 : 8)); if (o.ch) { c.font = '800 19px sans-serif'; c.fillText(o.ch, 0, 6); } else c.fillRect(-o.r, -o.r, o.r * 2, o.r * 1.5); c.restore(); }
   for (const o of S.fx) { c.globalAlpha = Math.min(1, o.t * 2); c.font = `900 ${o.size}px sans-serif`; c.lineWidth = 4; c.strokeStyle = '#111'; c.strokeText(o.s, o.x, o.y); c.fillStyle = o.col; c.fillText(o.s, o.x, o.y); } c.globalAlpha = 1;
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
   if (stick.id !== null) { c.globalAlpha = .35; ell(stick.x, stick.y, 52, 52, '#fff'); c.globalAlpha = .75; ell(stick.x + stick.dx * 52, stick.y + stick.dy * 52, 23, 23, '#fff'); c.globalAlpha = 1; }
@@ -286,6 +410,7 @@ function updateHud() {
   const p = S.p; $('hp').style.transform = `scaleX(${p.hp / p.max})`; $('hpText').textContent = `体力 ${Math.ceil(p.hp)}`;
   $('rage').style.transform = `scaleX(${S.rage / 100})`; $('rage').parentNode.classList.toggle('full', S.rage >= 100); $('spinBtn').classList.toggle('ready', S.rage >= 100);
   $('score').textContent = S.score.toLocaleString(); $('wave').textContent = `ウェーブ${S.wave} 残り${S.en.length + S.queue.length}`;
+  $('relay').hidden = !relayMode; if (relayMode) $('relay').textContent = !feed.ok ? 'r.kojira.io 再接続中' : feed.eose || feed.old.length ? 'r.kojira.io 受信中' : 'r.kojira.io 投稿待ち';
   $('combo').textContent = S.combo > 2 && mode === 'play' ? S.combo + 'コンボ' : '';
 }
 
@@ -306,11 +431,15 @@ for (const n of ['pointerup', 'pointercancel']) addEventListener(n, e => { if (e
 addEventListener('contextmenu', e => e.preventDefault());
 addEventListener('blur', () => pause(true)); document.addEventListener('visibilitychange', () => { if (document.hidden) pause(true); });
 $('spinBtn').addEventListener('pointerdown', e => { e.preventDefault(); spin(); });
-$('startBtn').onclick = start; $('againBtn').onclick = start; $('pauseBtn').onclick = () => pause(true); $('resumeBtn').onclick = () => pause(false); $('muteBtn').onclick = () => setMute(!muted);
-$('best').textContent = best ? `自己ベスト ${best.toLocaleString()}` : '';
-
-S = fresh(); resetFloor();
-for (let i = 0; i < 26; i++) { const a = rnd(0, TAU), d = rnd(150, 520); S.wave = 1; spawn(['zombie', 'bot', 'runner', 'spammer'][i % 4], W / 2 + Math.cos(a) * d, H / 2 + Math.sin(a) * d); }
+$('startBtn').onclick = () => start(false); $('relayBtn').onclick = () => start(true); $('againBtn').onclick = () => start(relayMode); for (const b of document.querySelectorAll('.toTitle')) b.onclick = toTitle; $('pauseBtn').onclick = () => pause(true); $('resumeBtn').onclick = () => pause(false); $('muteBtn').onclick = () => setMute(!muted);
+function toTitle() {
+  feedClose(); clearInput(); S = fresh(); resetFloor(); mode = 'title'; $('combo').textContent = ''; $('banner').classList.remove('on');
+  const a = +store.get('chainsaw-best') || 0, b = +store.get('chainsaw-best-relay') || 0;
+  $('best').textContent = [a && `自己ベスト ${a.toLocaleString()}`, b && `リレーモード ${b.toLocaleString()}`].filter(Boolean).join(' / ');
+  for (let i = 0; i < 26; i++) { const t = rnd(0, TAU), d = rnd(150, 520); S.wave = 1; spawn(['zombie', 'bot', 'runner', 'spammer'][i % 4], W / 2 + Math.cos(t) * d, H / 2 + Math.sin(t) * d); }
+  panel('title');
+}
+toTitle();
 let last = performance.now();
 function frame(now) {
   let dt = Math.min(.1, (now - last) / 1000); last = now;
@@ -321,5 +450,5 @@ function frame(now) {
   draw(); requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
-window.__game = { get state() { return S; }, get mode() { return mode; } };
+window.__game = { get state() { return S; }, get mode() { return mode; }, feed };
 })();
